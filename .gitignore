@@ -8,6 +8,7 @@ tinytuya.json
 # your settings (bulb IP, preset, tweaks)
 config.json
 # songs the app has learned from your library
+library.db*
 tracks/
 
 # --- Python / environment ---

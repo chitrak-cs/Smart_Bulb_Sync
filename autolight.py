@@ -1,19 +1,17 @@
-"""autolight - the light engine: learn each song on first play, replay it ahead of time after.
+"""autolight - the engine: learns every song you play, and replays it ahead of time on the bulb.
 
-First time a song plays: lights follow the live audio while every audio frame is
-recorded into tracks/<artist>--<title>--<seconds>.json, indexed by song position.
-Next times: the saved frames are read *ahead of the playhead*, so the bulb gets each
-command early enough to cancel the Wi-Fi delay. Gaps (skipped parts) are filled in on
-later plays. Only band loudness numbers are stored, never the audio itself.
+Two independent jobs share the same audio stream:
+  learning  - runs in EVERY mode (even Colour / White / Off): each audio frame is stored in
+              the song library (library.py), indexed by song position.
+  lighting  - only in Auto and Live. In Auto, known parts are read *ahead of the playhead*,
+              so the bulb gets each command early enough to cancel the Wi-Fi delay.
 
 The Engine is controlled by config.Config (mode, preset, tweaks...) and is normally run
 by service.py, which also serves the UI.
 """
-import base64
 import collections
 import json
 import os
-import re
 import select
 import subprocess
 import threading
@@ -23,16 +21,16 @@ from urllib.parse import unquote
 import numpy as np
 
 import bulb
+import library
 from config import Config, clean_settings
+from library import FRAME_S, Track, slug
 from music import BANDS, BLOCK, RATE, SEND_HZ, map_audio_to_color
-from presets import PRESETS
 
-FRAME_S = BLOCK / RATE                 # 0.032 s of audio per stored frame
-TRACKS = bulb.HERE / "tracks"
-DB_MIN, DB_SPAN = -60.0, 110.0         # loudness is stored as 0-255 over this dB range
 CAPTURE_LAG = -0.054                   # measured with a synthetic beat: aligns saved frames to song time
 MIN_SONG_S = 30                        # ignore shorter clips (ads, notification sounds)
-MUSIC_MODES = ("auto", "live")
+MAX_SONG_S = 3 * 3600                  # ignore endless streams
+SILENCE = 2e-4                         # quieter than this = muted / not really audible: don't learn it
+MUSIC_MODES = ("auto", "live")         # modes in which the bulb follows the music
 
 
 # ----------------------------------------------------------------- media player (MPRIS)
@@ -81,101 +79,6 @@ def song_info(md):
     return title, get("xesam:artist") or [], (get("mpris:length") or 0) / 1e6
 
 
-# ----------------------------------------------------------------- saved songs
-def slug(s):
-    return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")[:60] or "x"
-
-
-def _enc(e):
-    return np.clip((20 * np.log10(np.asarray(e) + 1e-9) - DB_MIN) / DB_SPAN * 255, 0, 255).astype(np.uint8)
-
-
-def _dec(c):
-    return 10 ** ((np.asarray(c, dtype=np.float32) / 255 * DB_SPAN + DB_MIN) / 20)
-
-
-class Track:
-    def __init__(self, title, artist, length):
-        self.title, self.artist, self.length = title, artist, float(length)
-        self.key = f"{slug(artist)}--{slug(title)}--{int(round(length))}"
-        self.path = TRACKS / f"{self.key}.json"
-        n = int(self.length / FRAME_S) + 2
-        self.code = np.zeros((n, 3), np.uint8)
-        self.lin = np.zeros((n, 3), np.float32)
-        self.mask = np.zeros(n, bool)
-        self.settings, self.dirty, self.last_i, self._mtime = {}, False, None, 0.0
-        self.norm = np.ones(3, np.float32)
-        if self.path.exists():
-            self._load()
-        self._renorm()
-
-    def _load(self):
-        j = json.loads(self.path.read_text())
-        self.settings = j.get("settings", {})
-        self.code = np.frombuffer(base64.b64decode(j["data"]), np.uint8).reshape(-1, 3).copy()
-        n = len(self.code)
-        self.mask = np.unpackbits(np.frombuffer(base64.b64decode(j["mask"]), np.uint8))[:n].astype(bool)
-        self.lin = _dec(self.code)
-        self._mtime = self.path.stat().st_mtime
-
-    @property
-    def coverage(self):
-        return float(self.mask.mean())
-
-    def refresh_settings(self):
-        """Pick up edits made from the UI / `lights set` while a song is playing."""
-        try:
-            m = self.path.stat().st_mtime
-            if m != self._mtime:
-                self.settings = json.loads(self.path.read_text()).get("settings", {})
-                self._mtime = m
-                return True
-        except Exception:
-            pass
-        return False
-
-    def _renorm(self):
-        if self.mask.sum() > 50:
-            self.norm = np.maximum(np.percentile(self.lin[self.mask], 98, axis=0), 1e-4)
-
-    def write(self, i, e):
-        """Record one frame's band energies at frame index i (first write wins)."""
-        if not (0 <= i < len(self.mask)) or self.mask[i]:
-            return
-        self.code[i] = _enc(e)
-        self.lin[i] = _dec(self.code[i])
-        self.mask[i] = True
-        self.dirty = True
-        j = self.last_i                      # fill 1-3 frame holes caused by timing jitter
-        if j is not None and 1 < i - j <= 4:
-            for k in range(j + 1, i):
-                if not self.mask[k]:
-                    self.code[k], self.lin[k], self.mask[k] = self.code[i], self.lin[i], True
-        self.last_i = i
-
-    def levels(self, i0, i1):
-        """Peak band levels (0-1) over stored frames i0..i1, or None if none are learned."""
-        a, b = max(0, i0), min(len(self.mask), i1 + 1)
-        if b <= a or not self.mask[a:b].any():
-            return None
-        seg = self.lin[a:b][self.mask[a:b]]
-        return np.minimum(1.0, seg / self.norm).max(axis=0)
-
-    def save(self):
-        self.refresh_settings()
-        self._renorm()
-        TRACKS.mkdir(exist_ok=True)
-        doc = {"version": 1, "title": self.title, "artist": self.artist, "length": self.length,
-               "frame_s": FRAME_S, "learned": round(self.coverage, 4), "settings": self.settings,
-               "data": base64.b64encode(self.code.tobytes()).decode(),
-               "mask": base64.b64encode(np.packbits(self.mask).tobytes()).decode()}
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(doc))
-        tmp.replace(self.path)
-        self._mtime = self.path.stat().st_mtime
-        self.dirty = False
-
-
 # ----------------------------------------------------------------- the engine
 class Clock:
     """Song position (s): MPRIS gives it ~1x/s, we interpolate with a monotonic clock."""
@@ -197,9 +100,11 @@ class Engine:
     def __init__(self, conf=None):
         self.conf = conf or Config()
         self.events = collections.deque(maxlen=80)           # recent log lines, shown in the UI
-        self.link = bulb.Link(log=self.say)
+        self.link = bulb.BackgroundLink(log=self.say)
         self.track, self.cur_key, self.active = None, "<none yet>", False
         self.mode, self.seen, self.master, self.src, self.ip = None, -1, 1.0, None, bulb.bulb_ip()
+        self.learn = True                                    # record songs into the library
+        library.init()
         self.player, self.now_playing = None, None
         self.clock, self.state = Clock(), {}
         self.col, self.vis = None, (0.0, 0.0, 0.0)           # last colour / band levels sent (for the UI)
@@ -221,22 +126,17 @@ class Engine:
             return
         self.seen = self.conf.version
         c = self.conf.snapshot()
-        self.master, self.src = c["master"], (c["source"] or None)
+        self.master, self.src, self.learn = c["master"], (c["source"] or None), c["learn"]
         if c["bulb_ip"] != self.ip:
             self.ip = c["bulb_ip"]
-            self.link._reconnect("bulb address changed", force=True)
+            self.link.reconnect("bulb address changed")
         prev, self.mode = self.mode, c["mode"]
+        # Changing mode only changes the lighting. The song being learned carries on.
         if self.mode in MUSIC_MODES:
-            if prev != self.mode:
-                self.finish_track()
-                self.cur_key, self.active = "<none yet>", False
-                self.clock.playing = False
-                if prev is not None and prev not in MUSIC_MODES:
-                    self.idle(c)                              # settle the bulb; music will wake it again
+            if prev is not None and prev not in MUSIC_MODES:
+                self.idle(c)                                  # settle the bulb; music will wake it again
         else:
-            self.finish_track()
-            self.cur_key, self.active = "<none yet>", False
-            self.clock.playing = False
+            self.active = False
             self.show_manual(c)
 
     def show_manual(self, c):
@@ -264,60 +164,67 @@ class Engine:
 
     # -- player state -------------------------------------------------------
     def poll(self):
-        if self.mode not in MUSIC_MODES:
-            return
+        """Once a second: what is playing? Keeps the current song up to date in every mode."""
+        lighting = self.mode in MUSIC_MODES
         p = find_playing(self.src)
         if p is None:
             self.player, self.now_playing = None, None
+            self.stop_song()
             if self.active:
-                self.deactivate()
+                self.active = False
+                self.idle()
             return
         title, artists, length = song_info(prop(p, "Metadata"))
         pos = (prop(p, "Position") or 0) / 1e6
-        self.player = p.rsplit(".", 1)[-1].split(".")[0].capitalize()
+        self.player = p.split("MediaPlayer2.", 1)[-1].split(".")[0].capitalize()
         self.now_playing = {"title": title, "artist": ", ".join(artists)}
-        usable = bool(title) and length >= MIN_SONG_S and title.lower() != "advertisement"
+        usable = bool(title) and MIN_SONG_S <= length <= MAX_SONG_S and title.lower() != "advertisement"
         key = (title, tuple(artists), round(length)) if usable else None
 
-        if not self.active:
+        if lighting and not self.active:
             self.activate()
         if key != self.cur_key:                      # a different song started
-            self.finish_track()
+            self.stop_song()
             self.cur_key = key
-            self.clock.playing = False
             self.last_sent_i = None
-            if usable and self.mode == "auto":
+            self.state = {}
+            if usable:
                 self.track = Track(title, ", ".join(artists) or "unknown", length)
-                self.state = {}
-                c = self.track.coverage
-                self.say(f"♪ {self.track.artist} - {title}: " +
-                         (f"replaying saved lights ({c:.0%} learned)" if c >= 0.9 else
-                          f"learning ({c:.0%} known so far)" if c > 0 else "new song, learning it now"))
-            else:
-                self.track, self.state = None, {}
-                self.say("♪ live sync only" + (" (learning is off)" if usable else " (no song info)"))
+                self.say(f"♪ {self.track.artist} - {title}: {self.describe(self.track)}")
+            elif lighting:
+                self.say("♪ live sync only (no song info)")
         if self.clock.update(pos) and self.track:
             self.track.last_i = None                 # position jumped: don't fill across it
         if self.track and self.track.refresh_settings():
             self.say("song settings updated")
+
+    def describe(self, t):
+        c = t.coverage
+        if c >= 0.9:
+            return f"replaying saved lights ({c:.0%} learned)" if self.mode == "auto" else "already learned"
+        if not self.learn:
+            return f"learning is off ({c:.0%} known)"
+        where = "" if self.mode in MUSIC_MODES else " in the background"
+        return f"learning{where} ({c:.0%} known so far)" if c > 0 else f"new song, learning it{where}"
 
     def activate(self):
         self.active = True
         ok = self.link.colour_on()
         self.say("music detected -> lights on" + ("" if ok else " (bulb not answering yet, retrying)"))
 
-    def deactivate(self):
-        self.finish_track()
-        self.cur_key, self.active = "<none yet>", False
-        self.clock.playing = False
-        self.idle()
-
-    def finish_track(self):
+    def stop_song(self):
+        """The song ended, changed or was paused: save what was learned."""
         if self.track is not None:
-            if self.track.dirty:
-                self.track.save()
+            gained = self.track.dirty
+            if self.track.save(finished=True) and gained:
                 self.say(f"saved '{self.track.title}' ({self.track.coverage:.0%} learned)")
             self.track = None
+        self.cur_key = "<none yet>"
+        self.clock.playing = False
+
+    @property
+    def recording(self):
+        return self.learn and self.track is not None and self.clock.playing
 
     # -- per audio frame ------------------------------------------------------
     def process(self, raw, pos):
@@ -326,7 +233,7 @@ class Engine:
         e = np.array([spec[m].mean() for m in self.bands], dtype=np.float32)
         self.peak = np.maximum(e, self.peak * 0.995)             # live auto-gain
         self.hold = np.maximum(self.hold, np.minimum(1.0, e / self.peak))
-        if self.track is not None:
+        if self.recording and np.abs(x).max() > SILENCE:         # a muted laptop must not teach silence
             self.track.write(int(round(pos / FRAME_S)), e)       # learn (first write wins)
 
     # -- send one colour to the bulb -------------------------------------------
@@ -334,7 +241,7 @@ class Engine:
         cfg = self.conf.effective(self.track.settings if self.track else None)
         self.state["cfg"] = cfg
         lv = None
-        if self.track is not None:
+        if self.track is not None and self.mode == "auto":        # Live mode never uses saved data
             ahead = self.clock.now() + (cfg["lead_ms"] + cfg["offset_ms"]) / 1000
             i1 = int(ahead / FRAME_S)
             lo = self.last_sent_i + 1 if self.last_sent_i is not None and 0 < i1 - self.last_sent_i < 20 else i1
@@ -354,17 +261,17 @@ class Engine:
         track = None
         if t is not None:
             track = {"key": t.key, "title": t.title, "artist": t.artist, "length": t.length,
-                     "coverage": round(t.coverage, 3), "replay": t.coverage >= 0.9,
+                     "coverage": round(t.coverage, 3), "known": t.coverage >= 0.9, "recording": self.learn,
                      "pos": round(self.clock.now(), 1) if self.clock.playing else None}
         return {"mode": self.mode, "active": self.active, "player": self.player, "playing": self.now_playing,
                 "track": track, "colour": self.col, "levels": self.vis,
                 "bulb": {"ok": self.link.healthy(), "ip": self.ip}, "events": list(self.events)[-14:]}
 
     def shutdown(self):
+        self.stop_song()
         if self.active:
-            self.deactivate()
-        else:
-            self.finish_track()
+            self.active = False
+            self.idle()
 
 
 # ----------------------------------------------------------------- the main loop
@@ -398,21 +305,20 @@ def run(eng=None, stop=None):
             else:
                 time.sleep(0.1)
             now = time.monotonic()
-            eng.link.tick()                                       # drain replies, keep-alive, self-heal
             eng.apply_config()
             if now - last_poll >= 1.0:
                 last_poll = now
                 eng.poll()
             while len(buf) >= FR:
                 raw, buf = buf[:FR], buf[FR:]
-                if eng.active:
+                if eng.active or eng.recording:                   # lighting, learning, or both
                     behind = len(buf) // FR                       # frames still queued after this one
                     eng.process(raw, eng.clock.now() - CAPTURE_LAG - behind * FRAME_S)
             if eng.active and now - last_send >= 1 / SEND_HZ:
                 last_send = now
                 eng.send()
             if eng.track is not None and eng.track.dirty and now - eng.last_save > 20:
-                eng.track.save()
+                eng.track.save()                                  # periodic, in case of a crash
                 eng.last_save = now
             if len(buf) > FR * 200:                               # never let a backlog build up
                 buf = buf[-FR * 4:]
@@ -422,90 +328,30 @@ def run(eng=None, stop=None):
         if rec is not None:
             rec.terminate()
         eng.shutdown()
+        eng.link.close()
         eng.say("engine stopped")
 
 
-# ----------------------------------------------------------------- song files (UI + CLI helpers)
-def _files():
-    return sorted(TRACKS.glob("*.json")) if TRACKS.exists() else []
-
-
-_meta = {}   # path -> (mtime, info): don't re-parse big files on every UI refresh
-
-
-def tracks_info():
-    out = []
-    for p in _files():
-        try:
-            m = p.stat().st_mtime
-            if p not in _meta or _meta[p][0] != m:
-                j = json.loads(p.read_text())
-                _meta[p] = (m, {"key": p.stem, "title": j["title"], "artist": j["artist"], "length": j["length"],
-                                "learned": j["learned"], "settings": j.get("settings", {})})
-            out.append(_meta[p][1])
-        except Exception:
-            continue
-    return out
-
-
-def _path(key):
-    p = TRACKS / f"{os.path.basename(key)}.json"
-    if not p.exists():
-        raise KeyError(key)
-    return p
-
-
-def update_track(key, settings=None, preset=None):
-    """Change one song's look. settings: {knob: value | None(=remove)}. preset: name, '' removes. Returns settings."""
-    p = _path(key)
-    j = json.loads(p.read_text())
-    st = j.setdefault("settings", {})
-    if settings == "reset":
-        st.clear()
-    for k, v in clean_settings(settings if isinstance(settings, dict) else {}).items():
-        if v is None:
-            st.pop(k, None)
-        else:
-            st[k] = v
-    if preset is not None:
-        if preset in PRESETS:
-            st["preset"] = preset
-        else:
-            st.pop("preset", None)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(j))
-    tmp.replace(p)
-    return st
-
-
-def forget_key(key):
-    p = _path(key)
-    j = json.loads(p.read_text())
-    p.unlink()
-    return f"{j['artist']} - {j['title']}"
-
-
-# command-line helpers (`lights tracks | set | forget | now`)
-def _match(fragment):
-    f = slug(fragment)
-    return [p for p in _files() if f in p.stem]
-
-
+# ----------------------------------------------------------------- command-line helpers (`lights tracks | set | forget | now`)
 def _one(fragment):
-    hits = _match(fragment)
+    f = fragment.casefold()
+    hits = [t["key"] for t in library.list_songs()
+            if slug(fragment) in t["key"] and slug(fragment) != "x" or f in f"{t['artist']} {t['title']}".casefold()]
     if len(hits) != 1:
-        raise SystemExit(f"'{fragment}' matches {len(hits)} songs" + (": " + ", ".join(h.stem for h in hits) if hits else ""))
-    return hits[0].stem
+        raise SystemExit(f"'{fragment}' matches {len(hits)} songs" + (": " + ", ".join(hits) if hits else ""))
+    return hits[0]
 
 
 def list_tracks():
-    ts = tracks_info()
+    ts = library.list_songs()
     if not ts:
         print("No songs learned yet. Play something while the service is running.")
+        return
     for t in ts:
         s = " ".join(f"{k}={v}" for k, v in t["settings"].items())
         print(f"{t['artist']} - {t['title']}  [{int(t['length'])//60}:{int(t['length'])%60:02d}, "
-              f"{t['learned']:.0%} learned]  {s}")
+              f"{t['learned']:.0%} learned, {t['plays']} plays]  {s}")
+    print(f"\n{len(ts)} songs, {sum(t['learned'] >= 0.9 for t in ts)} fully learned")
 
 
 def set_settings(fragment, pairs):
@@ -517,16 +363,16 @@ def set_settings(fragment, pairs):
         k, _, v = pair.partition("=")
         if k == "preset":
             preset = v
-        elif k in (clean_settings({k: 0}) or {}):
+        elif k in clean_settings({k: 0}):
             if upd != "reset":
                 upd[k] = float(v)
         else:
             raise SystemExit(f"unknown setting '{k}'")
-    print(update_track(key, upd, preset) or "defaults")
+    print(library.update_song(key, upd, preset) or "defaults")
 
 
 def forget(fragment):
-    print(f"forgot {forget_key(_one(fragment))} (it will be re-learned next play)")
+    print(f"forgot {library.forget(_one(fragment))} (it will be re-learned next play)")
 
 
 def now():

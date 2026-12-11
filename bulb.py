@@ -2,10 +2,12 @@
 
 Reads the device id + local key from devices.json (never prints the key).
 """
+import collections
 import json
 import pathlib
 import select
 import sys
+import threading
 import time
 
 import tinytuya
@@ -24,7 +26,8 @@ def bulb_ip():
 
 def connect():
     dev = json.loads((HERE / "devices.json").read_text())[0]
-    d = tinytuya.BulbDevice(dev["id"], bulb_ip(), dev["key"], version=3.5)
+    d = tinytuya.BulbDevice(dev["id"], bulb_ip(), dev["key"], version=3.5,
+                            connection_timeout=2, connection_retry_limit=1, connection_retry_delay=0)
     d.set_socketPersistent(True)  # keep one TCP connection: much faster updates
     d.set_socketTimeout(2)
     return d
@@ -172,8 +175,75 @@ class Link:
         return self.send({20: False}, wait=True)
 
 
+class BackgroundLink:
+    """A Link that lives on its own thread, so a slow or missing bulb never stalls the caller.
+
+    Commands (on/off/white...) are queued in order. Colour frames are "latest wins": if the
+    network is slow, stale colours are dropped instead of piling up.
+    """
+
+    def __init__(self, log=print):
+        self.log = log
+        self.commands, self.colour = collections.deque(), None
+        self.wake, self.closing = threading.Event(), False
+        self.link = None
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        self.link = Link(log=self.log)
+        while True:
+            try:
+                if self.commands:
+                    name, args = self.commands.popleft()
+                    if getattr(self.link, name)(*args) is False and name != "_reconnect":
+                        self.log(f"[bulb] did not confirm '{name}' - check its power and IP address")
+                    continue
+                if self.closing:
+                    break
+                colour, self.colour = self.colour, None
+                if colour:
+                    self.link.hsv(*colour)
+                self.link.tick()
+            except Exception as e:
+                self.log(f"[bulb] {type(e).__name__}: {e}")
+            self.wake.wait(0.03)
+            self.wake.clear()
+        self.link.close()
+
+    def _queue(self, name, *args):
+        self.colour = None                       # a command supersedes any colour still waiting
+        self.commands.append((name, args))
+        self.wake.set()
+        return True
+
+    def hsv(self, h, s, v):
+        self.colour = (h, s, v)
+        self.wake.set()
+
+    def colour_on(self):
+        return self._queue("colour_on")
+
+    def white(self, bright=None, temp=None):
+        return self._queue("white", bright, temp)
+
+    def off(self):
+        return self._queue("off")
+
+    def reconnect(self, why):
+        return self._queue("_reconnect", why, True)
+
+    def healthy(self):
+        return self.link is not None and self.link.healthy()
+
+    def close(self, timeout=5):
+        """Send what's still queued (e.g. "back to white"), then stop."""
+        self.closing = True
+        self.wake.set()
+        self.thread.join(timeout)
+
+
 if __name__ == "__main__":
-    import time
 
     d = connect()
     print("status:", {k: v for k, v in d.status().get("dps", {}).items() if k in ("20", "21", "22")})

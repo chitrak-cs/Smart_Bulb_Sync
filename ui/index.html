@@ -80,6 +80,9 @@ select:focus,input[type=text]:focus{border-color:var(--accent)}
 .song .meta span{font-size:12px;color:var(--mute)}
 .song .pct{font-size:12px;color:var(--ok);font-weight:700;min-width:44px;text-align:right}
 .song .body{margin-top:14px;border-top:1px solid var(--line);padding-top:14px}
+.stats{display:flex;gap:10px;margin-bottom:14px}
+.stat{flex:1;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:10px 14px}
+.stat b{display:block;font-size:20px}.stat span{font-size:12px;color:var(--mute)}
 .swatches{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 16px}
 .swatches button{width:34px;height:34px;border-radius:50%;border:2px solid #0006;cursor:pointer}
 .log{font:12px/1.6 ui-monospace,Menlo,Consolas,monospace;color:var(--mute);background:#0b0b14;border:1px solid var(--line);border-radius:12px;padding:12px;max-height:200px;overflow:auto;white-space:pre-wrap}
@@ -146,7 +149,7 @@ const debounce = (fn, ms = 150) => { let t; return (...a) => { clearTimeout(t); 
 let META = null, ST = null, CFG = null, TRACKS = [], TAB = (location.hash.slice(1).split(":")[0]) || localStorage.getItem("tab") || "presets", OPEN = new Set();
 const OPEN_FIRST = location.hash.endsWith(":open");   // #songs:open expands the first song (used for screenshots)
 const MODE_LABELS = { auto: "Auto", live: "Live", static: "Colour", white: "White", off: "Off" };
-const MODE_HINT = { auto: "Learns each new song, replays it perfectly next time", live: "Reacts to sound only, saves nothing",
+const MODE_HINT = { auto: "Syncs to music, using what it has learned about each song", live: "Reacts to the sound as it happens, ignores saved data",
   static: "One steady colour", white: "Plain white light", off: "Bulb off" };
 
 // ---- colour helpers
@@ -198,24 +201,26 @@ function paint() {
   orb.classList.toggle("off", !css);
   if (css) document.documentElement.style.setProperty("--c", css);
 
-  // now playing
-  const t = s.track, np = s.playing;
+  // now playing. Learning happens in every mode, so the song and its progress always show.
+  const t = s.track, np = s.playing, music = CFG.mode === "auto" || CFG.mode === "live";
   const tag = $("#tag"), bar = $("#learnbar");
-  if (CFG.mode === "auto" || CFG.mode === "live") {
-    $("#title").textContent = np && np.title ? np.title : "Nothing playing";
-    $("#artist").textContent = np ? (np.artist || s.player || "") : "Play something in Spotify or any player";
-    if (t) {
-      tag.className = "tag " + (t.replay ? "replay" : "learn");
-      tag.textContent = t.replay ? `Replaying saved lights · ${Math.round(t.coverage * 100)}%` : `Learning · ${Math.round(t.coverage * 100)}% known`;
-      bar.style.display = ""; $("#learnfill").style.width = Math.round(t.coverage * 100) + "%";
-    } else {
-      bar.style.display = "none";
-      tag.className = "tag " + (s.active ? "live" : ""); tag.textContent = s.active ? "Live sync" : "Waiting for music";
-    }
+  const modeName = { static: "Steady colour", white: "White light", off: "Bulb off" }[CFG.mode];
+  $("#title").textContent = np && np.title ? np.title : (music ? "Nothing playing" : modeName);
+  $("#artist").textContent = np ? [np.artist || s.player, music ? "" : modeName].filter(Boolean).join(" · ")
+    : (CFG.learn ? "Play something and it gets learned" : "Play something in Spotify or any player");
+  bar.style.display = t ? "" : "none";
+  if (t) {
+    const pct = Math.round(t.coverage * 100);
+    $("#learnfill").style.width = pct + "%";
+    let cls = "learn", text;
+    if (CFG.mode === "auto" && t.known) { cls = "replay"; text = `Replaying saved lights · ${pct}%`; }
+    else if (t.known) { cls = "replay"; text = `Already learned · ${pct}%`; }
+    else if (!t.recording) { cls = ""; text = `Learning is off · ${pct}% known`; }
+    else text = `${music ? "Learning" : "Learning in background"} · ${pct}% known`;
+    tag.className = "tag " + cls; tag.textContent = text;
   } else {
-    $("#title").textContent = { static: "Steady colour", white: "White light", off: "Bulb off" }[CFG.mode];
-    $("#artist").textContent = "Music sync paused"; bar.style.display = "none";
-    tag.className = "tag"; tag.textContent = "manual";
+    tag.className = "tag " + (s.active ? "live" : "");
+    tag.textContent = s.active ? "Live sync" : (music ? "Waiting for music" : "manual");
   }
   const lv = $("#levels").querySelectorAll("i");
   s.levels.forEach((x, i) => lv[i].style.height = (s.active ? Math.round(x * 100) : 0) + "%");
@@ -299,20 +304,34 @@ function paneM(pane) {
     el("button", { class: "btn", onclick: () => setCfg({ mode: "off" }) }, "Turn bulb off")));
 }
 
+const SORTS = { recent: ["Recently played", (a, b) => b.last_heard - a.last_heard], plays: ["Most played", (a, b) => b.plays - a.plays],
+  learned: ["Best learned", (a, b) => b.learned - a.learned], title: ["Title A–Z", (a, b) => a.title.localeCompare(b.title)] };
+let SORT = localStorage.getItem("sort") || "recent";
+
 async function paneS(pane) {
-  TRACKS = (await api("/api/tracks")).sort((a, b) => b.learned - a.learned);   // best-learned first
+  TRACKS = await api("/api/tracks");
   pane.innerHTML = "";
-  pane.append(el("h3", {}, "Learned songs"), el("p", { class: "sub" }, "Every song you play is learned once. Give a song its own preset or tweaks, or forget it to learn again."));
-  if (!TRACKS.length) { pane.append(el("div", { class: "empty" }, "No songs yet. Play something while the mode is Auto.")); return; }
-  const q = el("input", { type: "text", placeholder: "Search songs…", style: "width:100%;margin-bottom:14px" });
+  pane.append(el("h3", {}, "Song library"), el("p", { class: "sub" }, "Every song you play on this computer is learned, whatever mode the bulb is in. Give a song its own preset or tweaks, or forget it to learn it again."));
+  if (!TRACKS.length) { pane.append(el("div", { class: "empty" }, "No songs yet. Just play some music.")); return; }
+  const full = TRACKS.filter(t => t.learned >= 0.9).length;
+  const hours = TRACKS.reduce((n, t) => n + t.length * t.learned, 0) / 3600;
+  const stat = (n, label) => el("div", { class: "stat" }, el("b", {}, n), el("span", {}, label));
+  pane.append(el("div", { class: "stats" }, stat(TRACKS.length, "songs"), stat(full, "fully learned"), stat(hours.toFixed(1) + " h", "of music known")));
+  const q = el("input", { type: "text", placeholder: "Search songs…", style: "flex:1;min-width:160px" });
+  const sort = el("select", {}, Object.entries(SORTS).map(([k, [label]]) => el("option", { value: k }, label)));
+  sort.value = SORT in SORTS ? SORT : "recent";
   const list = el("div");
   const draw = () => {
     list.innerHTML = "";
     const f = q.value.toLowerCase();
-    for (const t of TRACKS.filter(t => (t.title + " " + t.artist).toLowerCase().includes(f))) list.append(songCard(t));
+    const hits = TRACKS.filter(t => (t.title + " " + t.artist).toLowerCase().includes(f)).sort(SORTS[sort.value][1]);
+    for (const t of hits.slice(0, 100)) list.append(songCard(t));
+    if (hits.length > 100) list.append(el("div", { class: "empty" }, `${hits.length - 100} more. Search to find them.`));
   };
-  if (OPEN_FIRST && !OPEN.size) OPEN.add(TRACKS[0].key);
-  q.addEventListener("input", draw); pane.append(q, list); draw();
+  if (OPEN_FIRST && !OPEN.size) OPEN.add([...TRACKS].sort(SORTS[sort.value][1])[0].key);
+  q.addEventListener("input", draw);
+  sort.addEventListener("change", () => { SORT = sort.value; localStorage.setItem("sort", SORT); draw(); });
+  pane.append(el("div", { class: "row", style: "margin-bottom:14px;flex-wrap:wrap" }, q, sort), list); draw();
 }
 function songCard(t) {
   const open = OPEN.has(t.key);
@@ -320,7 +339,7 @@ function songCard(t) {
   const nOver = Object.keys(t.settings).length;
   const card = el("div", { class: "song" });
   const top = el("div", { class: "top", onclick: () => { open ? OPEN.delete(t.key) : OPEN.add(t.key); card.replaceWith(songCard(t)); } },
-    el("div", { class: "meta" }, el("b", {}, t.title), el("span", {}, `${t.artist} · ${mins}${nOver ? " · customised" : ""}`)),
+    el("div", { class: "meta" }, el("b", {}, t.title), el("span", {}, `${t.artist} · ${mins} · ${t.plays} play${t.plays === 1 ? "" : "s"}${nOver ? " · customised" : ""}`)),
     el("div", { class: "pct" }, Math.round(t.learned * 100) + "%"), el("span", { style: "color:var(--mute)" }, open ? "▾" : "▸"));
   card.append(top);
   if (open) {
@@ -349,11 +368,15 @@ function paneC(pane) {
     el("option", { value: "" }, "Any player (Spotify preferred)"), el("option", { value: "spotify" }, "Spotify only"),
     el("option", { value: "vlc" }, "VLC only"), el("option", { value: "firefox" }, "Firefox only"), el("option", { value: "chrome" }, "Chrome only"));
   src.value = CFG.source;
+  const learn = el("select", { onchange: () => setCfg({ learn: learn.value === "on" }) },
+    el("option", { value: "on" }, "On: learn every song I play"), el("option", { value: "off" }, "Off: don't save anything new"));
+  learn.value = CFG.learn ? "on" : "off";
   const ip = el("input", { type: "text", value: CFG.bulb_ip, style: "width:160px" });
   const ipbtn = el("button", { class: "btn", onclick: () => setCfg({ bulb_ip: ip.value }).then(c => { ip.value = c.bulb_ip; }) }, "Save");
   pane.append(el("h3", {}, "Settings"), el("p", { class: "sub" }, "Changes apply instantly and are remembered."),
     row("When the music stops", "What the bulb does between songs and at rest", idle),
-    row("Music source", "Which player the lights should follow", src),
+    row("Background learning", "Works in every mode, even with the bulb off", learn),
+    row("Music source", "Which player to follow and learn from", src),
     row("Bulb address", "Local IP of the bulb (give it a fixed address in your router)", el("div", { class: "row" }, ip, ipbtn)),
     el("h3", { style: "margin-top:22px" }, "Activity"), el("div", { class: "log", id: "log" }, ""));
   paintLog();

@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import autolight
 import bulb
+import library
 from config import IDLE, MODES, Config
 from presets import PARAMS, PRESETS
 
@@ -58,7 +59,7 @@ def make_handler(eng, conf):
             if path == "/api/meta":
                 return self._send(200, meta())
             if path == "/api/tracks":
-                return self._send(200, autolight.tracks_info())
+                return self._send(200, library.list_songs())
             self._send(404, {"error": "not found"})
 
         def do_POST(self):
@@ -70,9 +71,9 @@ def make_handler(eng, conf):
                 if path == "/api/config":
                     return self._send(200, conf.update(body))
                 if path == "/api/track":
-                    return self._send(200, autolight.update_track(body["key"], body.get("set"), body.get("preset")))
+                    return self._send(200, library.update_song(body["key"], body.get("set"), body.get("preset")))
                 if path == "/api/forget":
-                    return self._send(200, {"forgot": autolight.forget_key(body["key"])})
+                    return self._send(200, {"forgot": library.forget(body["key"])})
                 self._send(404, {"error": "not found"})
             except KeyError:
                 self._send(404, {"error": "unknown song"})

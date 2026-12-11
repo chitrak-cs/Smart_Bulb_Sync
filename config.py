@@ -23,6 +23,7 @@ BASE = {
     "master": 1.0,                         # master brightness 0.05-1
     "idle": "white",                       # when the music stops: white | off | keep
     "source": "",                          # "" = any player, or e.g. "spotify"
+    "learn": True,                         # learn songs in every mode, even when the bulb isn't syncing
     "static": {"h": 280, "s": 1000, "v": 800},
     "white": {"bright": 800, "temp": 300},  # temp: 0 = warm ... 1000 = cool
     "bulb_ip": bulb.BULB_IP,
@@ -63,6 +64,8 @@ class Config:
             d["preset"] = patch["preset"]
         if patch.get("idle") in IDLE:
             d["idle"] = patch["idle"]
+        if isinstance(patch.get("learn"), bool):
+            d["learn"] = patch["learn"]
         if "master" in patch:
             d["master"] = max(0.05, min(1.0, float(patch["master"])))
         if "source" in patch:

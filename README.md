@@ -12,7 +12,7 @@ It listens to whatever your computer is playing (Spotify, VLC, a browser tab, an
 
 | | |
 |---|---|
-| 🧠 **Learns each song once** | The first time a song plays, its loudness pattern (bass / mid / treble, every 32 ms) is saved. From then on the lights are driven from the saved data, **read ahead of the playhead**, so they land on the beat with no Wi-Fi lag. |
+| 🧠 **Learns everything you play** | In **every mode**, even with the bulb off, the first time a song plays its loudness pattern (bass / mid / treble, every 32 ms) is saved. From then on the lights are driven from the saved data, **read ahead of the playhead**, so they land on the beat with no Wi-Fi lag. |
 | 🎛 **A proper UI** | A dark dashboard with a live orb that mirrors the real bulb, now-playing, learning progress and live bass/mid/treble meters. |
 | 🎨 **10 genre & mood presets + yours** | Balanced, Party, Club, Rock, Chill, Romantic, Neon, Fire, Ocean, Forest, plus a **Yours** slot you define in `presets.py`. One click, applies instantly. |
 | 🎚 **13 tuning knobs** | Colour range, speed, richness, beat sensitivity, attack/release, brightness floor, sync timing and more. Tune globally or **per song**. |
@@ -21,10 +21,10 @@ It listens to whatever your computer is playing (Spotify, VLC, a browser tab, an
 
 ## 📸 Tour
 
-### Replay mode: saved lights, tuned per song
+### Your song library
 <img src="docs/screenshots/songs.png" alt="Songs tab with per-song preset and sliders" width="900">
 
-Every learned song shows how much of it is known. Give any song its own preset or tweak individual knobs, or forget it to learn it again.
+Every learned song shows how much of it is known and how often you've played it. Search, sort by recent / most played / best learned, give any song its own preset or tweaks, or forget it to learn it again.
 
 ### Tune everything
 <img src="docs/screenshots/tune.png" alt="Tune tab" width="900">
@@ -106,17 +106,17 @@ ln -s "$PWD/lights" ~/.local/bin/lights
 
 ## 🎵 Using it
 
-1. Leave the mode on **Auto**.
-2. Play a song in Spotify (or anything). The orb lights up, the tag says **Learning**, and the bulb follows the music live.
-3. Play the same song again, and the tag says **Replaying saved lights**. The lights are now perfectly timed.
+1. Just play music. It is learned in the background whatever the bulb is doing (switch this off under *Settings → Background learning*).
+2. Set the mode to **Auto** when you want a light show. On a new song the tag says **Learning** and the bulb follows the music live.
+3. Play a song it already knows, and the tag says **Replaying saved lights**. The lights are now perfectly timed.
 4. Pause, and the bulb goes back to white (or off, your choice).
 
 ### Modes
 
 | Mode | What it does |
 |---|---|
-| **Auto** | Reacts to music and learns every new song so replays are perfectly timed. |
-| **Live** | Reacts to the music only, saves nothing. |
+| **Auto** | Syncs to the music, using the saved data for songs it knows so they're perfectly timed. |
+| **Live** | Reacts to the sound as it happens, ignoring saved data. |
 | **Colour** | One steady colour you pick in the *Manual* tab. |
 | **White** | Plain white light with your warm/cool and brightness setting. |
 | **Off** | Bulb off. |
@@ -141,6 +141,7 @@ lights on | off | white    quick control
 lights color <name>        red green blue purple pink orange yellow cyan
 lights preset <name>       party club rock chill romantic neon fire ocean forest balanced
 lights mode <name>         auto live static white off
+lights learn on | off      background learning
 lights now                 what's playing and how much of it is learned
 lights tracks              list learned songs
 lights set <song> hue_min=0 hue_max=60 preset=fire    tweak one song  (reset = clear)
@@ -165,24 +166,40 @@ lights run                 run the service in the foreground (debugging)
 - **Self-healing connection:** Tuya bulbs answer every command; if those replies pile up unread the connection jams. The app drains replies, sends keep-alives, and reconnects automatically if the bulb goes quiet.
 - **One owner for the bulb:** the bulb allows a single local connection, so the background service owns it and the UI and CLI talk to the service.
 
+### The song library
+
+All songs live in one SQLite file, `library.db`:
+
+| Table | One row per song, holding |
+|---|---|
+| `songs` | artist, title, length, how much is learned, your per-song settings, play count, first and last heard |
+| `frames` | the compressed loudness data: 3 bytes (bass, mid, treble) per 32 ms, plus a "heard this part" bit |
+
+- A song is matched by artist + title with a 2-second tolerance on length, so slightly different reports of one song don't create duplicates.
+- An entry is only created after 10 seconds have been heard, so skips and player glitches leave nothing behind.
+- Near-silence is never learned, so a muted laptop can't overwrite a song with nothing.
+- A typical 4-minute song takes about 20 KB: a thousand songs is around 20 MB.
+- Older `tracks/*.json` files are imported automatically the first time, and left in place as a backup.
+
 ### Project layout
 
 ```text
 service.py     background process: engine + web UI + local API (127.0.0.1:8765)
-autolight.py   the engine: MPRIS, audio capture, learn / replay, song files
+autolight.py   the engine: MPRIS, audio capture, learn / replay
+library.py     the song library (SQLite)
 music.py       audio -> colour mapping and the default knob values
 presets.py     the genre presets and the list of tuning knobs (the UI is generated from this)
 config.py      persistent settings and the layering of presets / tweaks
 bulb.py        Tuya connection with self-healing and keep-alive
 lights.py      command line + installer       lights   launcher script
 ui/            index.html (the whole front end) and icon.svg
-tracks/        learned songs (created at runtime, git-ignored)
+library.db     your learned songs (created at runtime, git-ignored)
 ```
 
 ## 🔐 Security notes
 
 - The UI and API listen on **127.0.0.1 only**. Changes need a custom header and a matching `Host`, so other websites you visit can't control your bulb.
-- `devices.json` (the bulb key), `config.json` and `tracks/` are git-ignored. If you ever published your Tuya **Access Secret**, regenerate it in the Tuya console.
+- `devices.json` (the bulb key), `config.json` and `library.db` are git-ignored. If you ever published your Tuya **Access Secret**, regenerate it in the Tuya console.
 
 ## 🧩 Other bulbs
 
@@ -192,7 +209,7 @@ The colour datapoint (`24`, a 12-character hex string `HHHHSSSSVVVV`), mode (`21
 
 | Problem | Try |
 |---|---|
-| UI says **Bulb not answering** | Check the IP in *Settings*, make sure the bulb is on Wi-Fi, and close the Smart Life app (some bulbs allow only one connection). Then `lights logs`. |
+| UI says **Bulb not answering** | Routers can give the bulb a new address: find it with `.venv/bin/python -m tinytuya scan` and enter it in *Settings*. Otherwise make sure the bulb is on Wi-Fi, and close the Smart Life app (some bulbs allow only one connection). Then `lights logs`. |
 | Lights don't react | Play something. The tag should say *Live sync* or *Learning*. Check `pw-record --help` works and the volume isn't muted. |
 | Lights feel late / early | Tune → *Sync nudge* (raise if late). Per song: Songs → open the song. |
 | It follows the wrong player | Settings → *Music source*. |

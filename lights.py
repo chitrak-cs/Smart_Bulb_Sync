@@ -10,6 +10,7 @@
   lights color <red|green|blue|purple|pink|orange|yellow|cyan>
   lights preset <name>      party, club, rock, chill, romantic, neon, fire, ocean, forest, balanced
   lights mode <auto|live|static|white|off>
+  lights learn <on|off>     learn songs in the background, in every mode
   lights now                what's playing and how much of it is learned
   lights tracks             list learned songs
   lights set <song> key=value ... | preset=<name> | reset      tweak one song
@@ -161,6 +162,8 @@ def quick(cmd, args):
         patch = {"mode": "static", "static": {"h": COLORS[name], "s": 1000, "v": 1000}}
     elif cmd == "preset" and args:
         patch = {"preset": args[0].lower(), "clear_overrides": True}
+    elif cmd == "learn" and args and args[0] in ("on", "off"):
+        patch = {"learn": args[0] == "on"}
     elif cmd == "mode" and args:
         patch = {"mode": args[0].lower()}
     if patch is None:
@@ -217,7 +220,7 @@ def main():
     elif cmd == "now":
         import autolight
         autolight.now()
-    elif cmd in ("on", "off", "white", "color", "preset", "mode"):
+    elif cmd in ("on", "off", "white", "color", "preset", "mode", "learn"):
         quick(cmd, args)
     else:
         print(__doc__)
