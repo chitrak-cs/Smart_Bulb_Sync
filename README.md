@@ -45,7 +45,7 @@ Choose what the bulb does when the music stops (white / off / stay as it is), re
 - A **media player that supports MPRIS** (Spotify, VLC, Firefox, Chrome and most others do). It tells the app which song is playing and where you are in it.
 - **Python 3.10+**
 - A **Tuya-based Wi-Fi bulb** (Wipro, Syska, Havells Smart, Philips-white-label...) that speaks the Tuya **v3.5** local protocol, paired with the **Smart Life** app.
-- Google Chrome / Chromium is optional. It gives you a native-looking app window; otherwise the default browser is used.
+- The app opens in its own window using GTK and WebKit (`sudo apt install python3-gi gir1.2-webkit2-4.1`, usually already present). Without them it opens in Chrome/Chromium app mode, or your default browser.
 
 > Tested with a Wipro 9 W B22 Wi-Fi LED bulb. Other Tuya bulbs usually work, but datapoint numbers can differ (see *Other bulbs*).
 
@@ -192,6 +192,7 @@ music.py       audio -> colour mapping and the default knob values
 presets.py     the genre presets and the list of tuning knobs (the UI is generated from this)
 config.py      persistent settings and the layering of presets / tweaks
 bulb.py        Tuya connection with self-healing and keep-alive
+window.py      the app's own window (GTK + WebKit)
 lights.py      command line + installer       lights   launcher script
 ui/            index.html (the whole front end) and icon.svg
 library.db     your learned songs (created at runtime, git-ignored)

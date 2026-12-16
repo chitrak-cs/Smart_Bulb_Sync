@@ -85,6 +85,12 @@ def ensure_service():
 def open_ui():
     if not ensure_service():
         sys.exit("The service did not start. Try `lights run` to see the error.")
+    # Preferred: our own GTK window (needs the system Python, which has GTK + WebKit).
+    check = f"import sys; sys.path.insert(0, {str(HERE)!r}); import window"     # really import it, don't guess
+    if subprocess.run(["/usr/bin/python3", "-B", "-c", check], capture_output=True).returncode == 0:
+        subprocess.Popen(["/usr/bin/python3", str(HERE / "window.py"), f"{URL()}/"], start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
     for browser in ("google-chrome", "chromium", "chromium-browser", "brave-browser", "microsoft-edge"):
         if shutil.which(browser):
             subprocess.Popen([browser, f"--app={URL()}/", "--window-size=1180,820"], start_new_session=True,
@@ -124,6 +130,7 @@ Exec={HERE / 'lights'} ui
 Icon=wipro-lights
 Terminal=false
 Categories=AudioVideo;Audio;
+StartupWMClass=wipro-lights
 Keywords=light;bulb;music;wipro;
 """)
     subprocess.run(["update-desktop-database", str(apps)], capture_output=True)
