@@ -79,6 +79,52 @@ def song_info(md):
     return title, get("xesam:artist") or [], (get("mpris:length") or 0) / 1e6
 
 
+# ----------------------------------------------------------------- audio capture
+class Capture:
+    """One pw-record process.
+
+    source=None: records the speaker monitor, i.e. everything the laptop plays.
+    source="spotify": records only that app's own output ports, so a video or a
+    notification playing at the same time can't get into the song being learned.
+    """
+
+    def __init__(self, source=None):
+        self.source, self.linked = source, set()
+        self.name = f"wipro-lights-{os.getpid()}"
+        props = ("{ stream.capture.sink=true }" if not source
+                 else "{ node.autoconnect=false node.name=%s }" % self.name)     # we wire it ourselves
+        self.proc = subprocess.Popen(["pw-record", "-P", props, "--format", "s16", "--rate", str(RATE),
+                                      "--channels", "2", "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def link(self):
+        """Connect the app's output ports to our recorder. Called often: apps reopen their streams."""
+        if not self.source:
+            return
+        try:
+            listing = subprocess.run(["pw-link", "-o", "-I"], capture_output=True, text=True, timeout=3).stdout
+            ports = {}
+            for line in listing.splitlines():
+                pid, _, full = line.strip().partition(" ")
+                node, _, port = full.strip().rpartition(":")
+                if self.source in node.lower() and port.startswith("output_"):
+                    ports[pid] = port
+            self.linked &= ports.keys()                          # forget streams that have gone
+            for pid, port in ports.items():
+                if pid in self.linked:
+                    continue
+                side = port.rsplit("_", 1)[-1]
+                results = [subprocess.run(["pw-link", pid, f"{self.name}:input_{ch}"], capture_output=True,
+                                          text=True, timeout=3)
+                           for ch in ([side] if side in ("FL", "FR") else ["FL", "FR"])]   # mono feeds both
+                if all(r.returncode == 0 or "exists" in r.stderr for r in results):
+                    self.linked.add(pid)
+        except Exception:
+            pass                                                  # try again next second
+
+    def close(self):
+        self.proc.terminate()
+
+
 # ----------------------------------------------------------------- the engine
 class Clock:
     """Song position (s): MPRIS gives it ~1x/s, we interpolate with a monotonic clock."""
@@ -228,7 +274,7 @@ class Engine:
 
     # -- per audio frame ------------------------------------------------------
     def process(self, raw, pos):
-        x = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        x = np.frombuffer(raw, dtype=np.int16).reshape(-1, 2).mean(axis=1).astype(np.float32) / 32768.0   # stereo -> mono
         spec = np.abs(np.fft.rfft(x * self.window))
         e = np.array([spec[m].mean() for m in self.bands], dtype=np.float32)
         self.peak = np.maximum(e, self.peak * 0.995)             # live auto-gain
@@ -278,21 +324,23 @@ class Engine:
 def run(eng=None, stop=None):
     eng = eng or Engine()
     stop = stop or threading.Event()
-    cmd = ["pw-record", "-P", "{ stream.capture.sink=true }", "--format", "s16",
-           "--rate", str(RATE), "--channels", "1", "-"]
-    FR = BLOCK * 2
+    FR = BLOCK * 4                                            # one frame: BLOCK samples x 2 channels x 2 bytes
     rec, buf, retry_at, warned = None, b"", 0.0, False
     last_poll = last_send = 0.0
     eng.say("engine started")
     try:
         while not stop.is_set():
             now = time.monotonic()
+            if rec is not None and rec.source != eng.src:         # "Music source" was changed
+                rec.close()
+                rec, retry_at = None, now
             if rec is None and now >= retry_at:                   # (re)start the audio capture
-                rec = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                rec = Capture(eng.src)
                 buf = b""
             if rec is not None:
-                if select.select([rec.stdout.fileno()], [], [], 0.1)[0]:
-                    chunk = os.read(rec.stdout.fileno(), 8192)
+                fd = rec.proc.stdout.fileno()
+                if select.select([fd], [], [], 0.1)[0]:
+                    chunk = os.read(fd, 8192)
                     if chunk:
                         buf += chunk
                         warned = False
@@ -300,7 +348,7 @@ def run(eng=None, stop=None):
                         if not warned:
                             eng.say("audio capture stopped, retrying every 3 s")
                             warned = True
-                        rec.terminate()
+                        rec.close()
                         rec, retry_at = None, now + 3
             else:
                 time.sleep(0.1)
@@ -308,6 +356,8 @@ def run(eng=None, stop=None):
             eng.apply_config()
             if now - last_poll >= 1.0:
                 last_poll = now
+                if rec is not None:
+                    rec.link()
                 eng.poll()
             while len(buf) >= FR:
                 raw, buf = buf[:FR], buf[FR:]
@@ -326,7 +376,7 @@ def run(eng=None, stop=None):
         pass
     finally:
         if rec is not None:
-            rec.terminate()
+            rec.close()
         eng.shutdown()
         eng.link.close()
         eng.say("engine stopped")

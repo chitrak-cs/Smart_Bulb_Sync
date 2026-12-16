@@ -376,7 +376,7 @@ function paneC(pane) {
   pane.append(el("h3", {}, "Settings"), el("p", { class: "sub" }, "Changes apply instantly and are remembered."),
     row("When the music stops", "What the bulb does between songs and at rest", idle),
     row("Background learning", "Works in every mode, even with the bulb off", learn),
-    row("Music source", "Which player to follow and learn from", src),
+    row("Music source", "Which player to follow and learn from. Choosing one records only its sound", src),
     row("Bulb address", "Local IP of the bulb (give it a fixed address in your router)", el("div", { class: "row" }, ip, ipbtn)),
     el("h3", { style: "margin-top:22px" }, "Activity"), el("div", { class: "log", id: "log" }, ""));
   paintLog();

@@ -178,6 +178,7 @@ All songs live in one SQLite file, `library.db`:
 - A song is matched by artist + title with a 2-second tolerance on length, so slightly different reports of one song don't create duplicates.
 - An entry is only created after 10 seconds have been heard, so skips and player glitches leave nothing behind.
 - Near-silence is never learned, so a muted laptop can't overwrite a song with nothing.
+- With *Music source* set to one player (e.g. Spotify), only that app's audio is recorded, so videos and notifications can't get mixed into a song. With *Any player*, the whole speaker output is recorded.
 - A typical 4-minute song takes about 20 KB: a thousand songs is around 20 MB.
 - Older `tracks/*.json` files are imported automatically the first time, and left in place as a backup.
 
